@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ボイストリミングツール - rinsan1120</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --surface:#ffffff; --text:#1c2430; --muted:#5b6a7d;
+    --border:#d5dbe4; --accent:#2563eb; --accent-soft:rgba(37,99,235,.16);
+    --wave:#8fa5bf; --wave-sel:#2563eb;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#12161d; --surface:#1b222d; --text:#e8edf4; --muted:#9aa9bd;
+      --border:#33405260; --border:#334052; --accent:#5b93ff; --accent-soft:rgba(91,147,255,.22);
+      --wave:#54687f; --wave-sel:#5b93ff;
+    }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:"Hiragino Kaku Gothic ProN","Hiragino Sans","Noto Sans JP",sans-serif;background:var(--bg);color:var(--text);line-height:1.6}
+  main{max-width:860px;margin:0 auto;padding:24px 16px 48px}
+  h1{font-size:20px;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:13px;margin:0 0 20px}
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:16px;margin-bottom:16px}
+  #drop{position:relative;border:2px dashed var(--border);border-radius:12px;padding:28px 16px;text-align:center;color:var(--muted);cursor:pointer;background:var(--surface)}
+  #drop.over{border-color:var(--accent);color:var(--accent)}
+  #drop input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+  #drop .big{font-size:15px;color:var(--text)}
+  .row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}
+  .field{display:flex;flex-direction:column;gap:4px}
+  .field label{font-size:12px;color:var(--muted)}
+  .field input[type=number]{width:110px;padding:8px 10px;font-size:15px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text)}
+  button{padding:9px 16px;font-size:14px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);cursor:pointer}
+  button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  button:disabled{opacity:.45;cursor:default}
+  #waveWrap{position:relative}
+  canvas#wave{width:100%;height:160px;display:block;border-radius:8px;background:var(--bg);touch-action:none;cursor:crosshair}
+  #fileInfo{font-size:13px;color:var(--muted);margin-top:8px;word-break:break-all}
+  #selInfo{font-size:14px;margin-top:10px}
+  #selInfo b{font-variant-numeric:tabular-nums}
+  .hint{font-size:12px;color:var(--muted);margin-top:6px}
+  #msg{font-size:13px;color:#c0392b;margin-top:8px;min-height:1.2em}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<main>
+  <h1>ボイストリミングツール</h1>
+  <p class="sub">音声ファイルをアップして、切り出したい長さ（秒）を指定すると、どの部分が切り出されるか波形で見て選べます。処理は全部ブラウザの中で行われ、ファイルがサーバーに送られることはありません。</p>
+
+  <div id="drop">
+    <div class="big">ここに音声ファイルをドロップ、またはクリックして選択</div>
+    <div>mp3 / wav / m4a など、ブラウザが再生できる形式</div>
+    <input type="file" id="fileInput" accept="audio/*">
+  </div>
+  <div id="msg"></div>
+
+  <div class="card hidden" id="editor">
+    <div id="waveWrap">
+      <canvas id="wave"></canvas>
+    </div>
+    <div id="fileInfo"></div>
+    <div id="selInfo"></div>
+    <p class="hint">波形の上でドラッグすると選択範囲を動かせます。範囲の両端をつまむと長さが変わります。</p>
+    <div class="row" style="margin-top:12px">
+      <div class="field">
+        <label for="lenInput">切り出す長さ（秒）</label>
+        <input type="number" id="lenInput" min="0.1" step="0.1" value="15">
+      </div>
+      <div class="field">
+        <label for="startInput">開始（秒）</label>
+        <input type="number" id="startInput" min="0" step="0.1" value="0">
+      </div>
+      <button id="playSel">▶ 選択箇所を再生</button>
+      <button id="playAll">▶ 全体を再生</button>
+      <button id="stopBtn" disabled>■ 停止</button>
+      <button id="download" class="primary">切り出してダウンロード（WAV）</button>
+    </div>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const drop = $("drop"), fileInput = $("fileInput"), msg = $("msg");
+const editor = $("editor"), canvas = $("wave"), ctx2d = canvas.getContext("2d");
+const lenInput = $("lenInput"), startInput = $("startInput");
+const playSelBtn = $("playSel"), playAllBtn = $("playAll"), stopBtn = $("stopBtn"), dlBtn = $("download");
+
+let actx = null;
+let buffer = null;          // AudioBuffer
+let fileName = "";
+let peaks = null;           // Float32Array of per-column peak (0..1)
+let sel = { start: 0, len: 15 };  // seconds
+let source = null;          // current BufferSource
+let playStartCtxTime = 0, playOffset = 0, playDur = 0, rafId = null;
+
+function ensureCtx(){
+  if(!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+  if(actx.state === "suspended") actx.resume();
+}
+function fmt(s){
+  if(!isFinite(s)) s = 0;
+  const m = Math.floor(s/60), ss = s - m*60;
+  return m > 0 ? m + ":" + ss.toFixed(1).padStart(4,"0") : ss.toFixed(1) + "秒";
+}
+function clampSel(){
+  if(!buffer) return;
+  const total = buffer.duration;
+  sel.len = Math.min(Math.max(sel.len, 0.1), total);
+  sel.start = Math.min(Math.max(sel.start, 0), Math.max(0, total - sel.len));
+}
+function computePeaks(){
+  const w = canvas.clientWidth || 800;
+  peaks = new Float32Array(w);
+  const ch0 = buffer.getChannelData(0);
+  const ch1 = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : null;
+  const per = Math.max(1, Math.floor(ch0.length / w));
+  for(let x = 0; x < w; x++){
+    let max = 0;
+    const base = x * per;
+    for(let i = 0; i < per; i += 16){
+      const v = Math.abs(ch0[base+i]) + (ch1 ? Math.abs(ch1[base+i]) : 0);
+      if(v > max) max = v;
+    }
+    peaks[x] = Math.min(1, max);
+  }
+}
+function draw(playheadSec){
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if(canvas.width !== w*dpr){ canvas.width = w*dpr; canvas.height = h*dpr; computePeaks(); }
+  ctx2d.setTransform(dpr,0,0,dpr,0,0);
+  ctx2d.clearRect(0,0,w,h);
+  if(!buffer || !peaks) return;
+  const total = buffer.duration;
+  const x0 = (sel.start/total)*w, x1 = ((sel.start+sel.len)/total)*w;
+  const css = getComputedStyle(document.documentElement);
+  const waveCol = css.getPropertyValue("--wave").trim() || "#8fa5bf";
+  const selCol = css.getPropertyValue("--wave-sel").trim() || "#2563eb";
+  const softCol = css.getPropertyValue("--accent-soft").trim() || "rgba(37,99,235,.16)";
+  // selection background
+  ctx2d.fillStyle = softCol;
+  ctx2d.fillRect(x0, 0, x1-x0, h);
+  // waveform
+  const mid = h/2;
+  for(let x = 0; x < w; x++){
+    const amp = peaks[x] * (mid-4);
+    ctx2d.fillStyle = (x >= x0 && x <= x1) ? selCol : waveCol;
+    ctx2d.fillRect(x, mid-amp, 1, Math.max(1, amp*2));
+  }
+  // selection borders
+  ctx2d.fillStyle = selCol;
+  ctx2d.fillRect(x0-1, 0, 2, h);
+  ctx2d.fillRect(x1-1, 0, 2, h);
+  // playhead
+  if(playheadSec != null && playheadSec >= 0){
+    const px = (playheadSec/total)*w;
+    ctx2d.fillStyle = "#e5484d";
+    ctx2d.fillRect(px-1, 0, 2, h);
+  }
+}
+function updateInfo(){
+  if(!buffer) return;
+  $("fileInfo").textContent = fileName + " ／ 全体 " + fmt(buffer.duration) + "（" + buffer.duration.toFixed(2) + "秒）／ " + buffer.sampleRate + "Hz";
+  $("selInfo").innerHTML = "選択中: <b>" + sel.start.toFixed(1) + "秒 〜 " + (sel.start+sel.len).toFixed(1) + "秒</b>（長さ <b>" + sel.len.toFixed(1) + "秒</b>）";
+  lenInput.value = Math.round(sel.len*10)/10;
+  startInput.value = Math.round(sel.start*10)/10;
+}
+function refresh(){ clampSel(); draw(null); updateInfo(); }
+
+async function loadFile(file){
+  msg.textContent = "";
+  ensureCtx();
+  try{
+    const arr = await file.arrayBuffer();
+    buffer = await actx.decodeAudioData(arr);
+  }catch(e){
+    msg.textContent = "このファイルは読み込めませんでした。別の形式で試してみてください。";
+    return;
+  }
+  fileName = file.name;
+  sel.start = 0;
+  sel.len = Math.min(parseFloat(lenInput.value) || 15, buffer.duration);
+  peaks = null;
+  editor.classList.remove("hidden");
+  requestAnimationFrame(()=>{ computePeaks(); refresh(); });
+}
+
+// file selection (the input overlays the drop area, so taps hit it directly)
+fileInput.addEventListener("change", ()=>{ if(fileInput.files[0]) loadFile(fileInput.files[0]); });
+["dragover","dragenter"].forEach(ev => drop.addEventListener(ev, e=>{ e.preventDefault(); drop.classList.add("over"); }));
+["dragleave","drop"].forEach(ev => drop.addEventListener(ev, e=>{ e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e=>{ const f = e.dataTransfer.files[0]; if(f) loadFile(f); });
+
+// numeric inputs
+lenInput.addEventListener("change", ()=>{ const v = parseFloat(lenInput.value); if(v > 0){ sel.len = v; refresh(); } });
+startInput.addEventListener("change", ()=>{ const v = parseFloat(startInput.value); if(v >= 0){ sel.start = v; refresh(); } });
+
+// waveform dragging
+let dragMode = null, dragStartX = 0, dragOrigStart = 0, dragOrigLen = 0;
+function posToSec(clientX){
+  const r = canvas.getBoundingClientRect();
+  return ((clientX - r.left) / r.width) * buffer.duration;
+}
+canvas.addEventListener("pointerdown", e=>{
+  if(!buffer) return;
+  stopPlay();
+  const sec = posToSec(e.clientX);
+  const edge = (6 / canvas.clientWidth) * buffer.duration;
+  dragStartX = e.clientX; dragOrigStart = sel.start; dragOrigLen = sel.len;
+  if(Math.abs(sec - sel.start) <= edge) dragMode = "left";
+  else if(Math.abs(sec - (sel.start+sel.len)) <= edge) dragMode = "right";
+  else if(sec > sel.start && sec < sel.start + sel.len) dragMode = "move";
+  else { dragMode = "move"; sel.start = sec - sel.len/2; refresh(); }
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", e=>{
+  if(!dragMode || !buffer) return;
+  const r = canvas.getBoundingClientRect();
+  const dsec = ((e.clientX - dragStartX) / r.width) * buffer.duration;
+  if(dragMode === "move"){ sel.start = dragOrigStart + dsec; }
+  else if(dragMode === "left"){ const ns = dragOrigStart + dsec; sel.len = dragOrigLen - (ns - dragOrigStart); sel.start = ns; if(sel.len < 0.1){ sel.len = 0.1; sel.start = dragOrigStart + dragOrigLen - 0.1; } }
+  else if(dragMode === "right"){ sel.len = dragOrigLen + dsec; }
+  refresh();
+});
+["pointerup","pointercancel"].forEach(ev => canvas.addEventListener(ev, ()=>{ dragMode = null; }));
+
+// playback
+function stopPlay(){
+  if(source){ try{ source.onended = null; source.stop(); }catch(e){} source = null; }
+  if(rafId){ cancelAnimationFrame(rafId); rafId = null; }
+  stopBtn.disabled = true;
+  draw(null);
+}
+function playRange(offset, dur){
+  if(!buffer) return;
+  ensureCtx();
+  stopPlay();
+  source = actx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(actx.destination);
+  playOffset = offset; playDur = dur;
+  playStartCtxTime = actx.currentTime;
+  source.onended = ()=> stopPlay();
+  source.start(0, offset, dur);
+  stopBtn.disabled = false;
+  const tick = ()=>{
+    const t = playOffset + (actx.currentTime - playStartCtxTime);
+    if(t <= playOffset + playDur){ draw(t); rafId = requestAnimationFrame(tick); }
+  };
+  tick();
+}
+playSelBtn.addEventListener("click", ()=> playRange(sel.start, sel.len));
+playAllBtn.addEventListener("click", ()=> playRange(0, buffer.duration));
+stopBtn.addEventListener("click", stopPlay);
+
+// WAV export of the selection
+function exportWav(){
+  const sr = buffer.sampleRate;
+  const startFrame = Math.floor(sel.start * sr);
+  const frameCount = Math.floor(sel.len * sr);
+  const nch = buffer.numberOfChannels;
+  const bytesPerSample = 2;
+  const dataSize = frameCount * nch * bytesPerSample;
+  const ab = new ArrayBuffer(44 + dataSize);
+  const v = new DataView(ab);
+  const wstr = (off, s)=>{ for(let i=0;i<s.length;i++) v.setUint8(off+i, s.charCodeAt(i)); };
+  wstr(0,"RIFF"); v.setUint32(4, 36+dataSize, true); wstr(8,"WAVE");
+  wstr(12,"fmt "); v.setUint32(16,16,true); v.setUint16(20,1,true);
+  v.setUint16(22,nch,true); v.setUint32(24,sr,true);
+  v.setUint32(28, sr*nch*bytesPerSample, true); v.setUint16(32, nch*bytesPerSample, true);
+  v.setUint16(34,16,true); wstr(36,"data"); v.setUint32(40,dataSize,true);
+  const chans = [];
+  for(let c=0;c<nch;c++) chans.push(buffer.getChannelData(c));
+  let off = 44;
+  for(let i=0;i<frameCount;i++){
+    for(let c=0;c<nch;c++){
+      let s = Math.max(-1, Math.min(1, chans[c][startFrame+i]));
+      v.setInt16(off, s < 0 ? s*0x8000 : s*0x7FFF, true);
+      off += 2;
+    }
+  }
+  const blob = new Blob([ab], {type:"audio/wav"});
+  const a = document.createElement("a");
+  const base = fileName.replace(/\.[^.]+$/, "") || "audio";
+  a.href = URL.createObjectURL(blob);
+  a.download = base + "_" + sel.start.toFixed(1) + "s-" + (sel.start+sel.len).toFixed(1) + "s.wav";
+  a.click();
+  setTimeout(()=> URL.revokeObjectURL(a.href), 5000);
+}
+dlBtn.addEventListener("click", exportWav);
+
+window.addEventListener("resize", ()=>{ peaks = null; if(buffer){ computePeaks(); draw(null); } });
+</script>
+</body>
+</html>
